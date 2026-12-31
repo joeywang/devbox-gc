@@ -32,6 +32,26 @@ class HookTests(unittest.TestCase):
         self.assertEqual(self.report(), {'job': 'review', 'cache': 'keep'})
         self.assertTrue((self.root / 'job').exists())
 
+    def test_lease_expiry_is_advisory(self):
+        import json
+        import devbox_gc
+        self.assertEqual(self.hook(*self.start, '--lease-seconds', '60'), 0)
+        self.assertEqual(self.hook('heartbeat', 't1'), 0)
+        last = json.loads(self.log.read_text().splitlines()[-1])
+        with self.log.open() as stream:
+            rules = devbox_gc.parse_events(stream, now=last['at'] + 60)
+        self.assertEqual(rules['job']['state'], 'expired')
+        items = devbox_gc.plan(self.root, rules)['items']
+        self.assertTrue(all(item['action'] == 'keep' for item in items))
+        self.assertTrue(any('lease-expired' in item['reasons'] for item in items))
+        self.assertEqual(self.hook('complete', 't1'), 0)
+        self.assertNotEqual(self.hook('heartbeat', 't1'), 0)
+
+    def test_legacy_and_invalid_leases(self):
+        self.assertNotEqual(self.hook(*self.start, '--lease-seconds', '0'), 0)
+        self.assertEqual(self.hook(*self.start), 0)
+        self.assertNotEqual(self.hook('heartbeat', 't1'), 0)
+
     def test_duplicate_writers(self):
         procs = [subprocess.Popen(self.command + self.start, stderr=subprocess.DEVNULL) for _ in range(4)]
         self.assertEqual(sum(p.wait() == 0 for p in procs), 1)

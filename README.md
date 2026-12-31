@@ -77,3 +77,14 @@ Git and container inventory, then separately approved cleanup with an audit trai
 ## License
 
 [MIT License](LICENSE) © 2026 Joey Wang.
+## Optional task leases
+
+```sh
+python3 devbox_hook.py "$ROOT" --events "$LOG" start job --scratch job --lease-seconds 60
+python3 devbox_hook.py "$ROOT" --events "$LOG" heartbeat job
+```
+
+Send a heartbeat every 20 seconds for this example. At 60 seconds without
+renewal, scratch is marked `lease-expired` but stays `keep`: missed heartbeats
+do not prove termination. A late heartbeat renews the lease. Only explicit
+completion can qualify scratch for review. Caches remain protected.
