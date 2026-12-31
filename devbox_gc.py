@@ -1,5 +1,6 @@
 """Read-only space planner for dedicated job directories on Linux."""
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -66,13 +67,67 @@ def plan(root, manifest):
                 items=sorted(items, key=lambda item: (-item['bytes'], item['name'])))
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError('duplicate field')
+    return fields
+
+
+def event_rules(path):
+    with path.open(encoding='utf8') as stream:
+        fcntl.flock(stream, fcntl.LOCK_SH)
+        return parse_events(stream)
+
+
+def parse_events(stream):
+    started, completed = set(), set()
+    owners = {}
+    for number, line in enumerate(stream, 1):
+        try:
+            row = json.loads(line, object_pairs_hook=unique_fields)
+            if not isinstance(row, dict):
+                raise ValueError('expected object')
+            task = row.get('task')
+            if not isinstance(task, str) or not task.strip():
+                raise ValueError('invalid task')
+            if row.get('event') == 'complete':
+                if set(row) != {'event', 'task'} or task not in started or task in completed:
+                    raise ValueError('unexpected completion')
+                completed.add(task)
+                continue
+            if (row.get('event') != 'start' or task in started or
+                    set(row) - {'event', 'task', 'scratch', 'cache'}):
+                raise ValueError('unexpected start or unknown field')
+            started.add(task)
+            for kind in ('scratch', 'cache'):
+                names = row.get(kind, [])
+                if not isinstance(names, list):
+                    raise ValueError('expected list')
+                for name in names:
+                    if (not isinstance(name, str) or not name.strip() or
+                            name in ('.', '..') or '/' in name or '\x00' in name):
+                        raise ValueError('expected direct child name')
+                    # A cache or repeated claim permanently vetoes review in this log.
+                    owners[name] = task if kind == 'scratch' and name not in owners else None
+        except ValueError as error:
+            raise ValueError(f'event line {number}: {error}') from error
+    return {name: dict(task=task, state='completed', exclusive=True, kind='scratch')
+            for name, task in owners.items() if task in completed}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
-    parser.add_argument('--manifest', type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument('--manifest', type=Path)
+    source.add_argument('--events', type=Path, help='trusted task lifecycle JSONL log')
     args = parser.parse_args()
     try:
-        rules = json.loads(args.manifest.read_text(encoding='utf8')) if args.manifest else {}
+        if args.events:
+            rules = event_rules(args.events)
+        else:
+            rules = json.loads(args.manifest.read_text(encoding='utf8')) if args.manifest else {}
         print(json.dumps(plan(args.root, rules), indent=2))
     except (ValueError, OSError) as error:
         parser.error(str(error))
