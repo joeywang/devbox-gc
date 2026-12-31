@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import time
 
 
 def inspect_entry(parent, name, device, seen, flags):
@@ -57,6 +58,8 @@ def plan(root, manifest):
                     and rule.get('kind') == 'scratch' and rule.get('exclusive') is True
                     and isinstance(rule.get('task'), str) and rule['task'].strip()):
                 flags.add('not-exclusive-completed-scratch')
+            if isinstance(rule, dict) and rule.get('state') == 'expired':
+                flags.add('lease-expired')
             size = inspect_entry(fd, name, device, set(), flags)
             items.append(dict(name=name, bytes=size, action='keep' if flags else 'review',
                               reasons=sorted(flags)))
@@ -80,7 +83,10 @@ def event_rules(path):
         return parse_events(stream)
 
 
-def parse_events(stream):
+def parse_events(stream, now=None):
+    leases = {}
+    if now is None:
+        now = int(time.time())
     started, completed = set(), set()
     owners = {}
     for number, line in enumerate(stream, 1):
@@ -91,14 +97,26 @@ def parse_events(stream):
             task = row.get('task')
             if not isinstance(task, str) or not task.strip():
                 raise ValueError('invalid task')
+            if row.get('event') == 'heartbeat':
+                at = row.get('at')
+                if (set(row) != {'event', 'task', 'at'} or task not in leases or
+                        task in completed or type(at) is not int or at < leases[task][0]):
+                    raise ValueError('invalid heartbeat')
+                leases[task] = (at, leases[task][1])
+                continue
             if row.get('event') == 'complete':
                 if set(row) != {'event', 'task'} or task not in started or task in completed:
                     raise ValueError('unexpected completion')
                 completed.add(task)
                 continue
             if (row.get('event') != 'start' or task in started or
-                    set(row) - {'event', 'task', 'scratch', 'cache'}):
+                    set(row) - {'event', 'task', 'scratch', 'cache', 'at', 'lease_seconds'}):
                 raise ValueError('unexpected start or unknown field')
+            if 'at' in row or 'lease_seconds' in row:
+                at, ttl = row.get('at'), row.get('lease_seconds')
+                if type(at) is not int or at < 0 or type(ttl) is not int or ttl <= 0:
+                    raise ValueError('invalid lease')
+                leases[task] = (at, ttl)
             started.add(task)
             for kind in ('scratch', 'cache'):
                 names = row.get(kind, [])
@@ -112,8 +130,14 @@ def parse_events(stream):
                     owners[name] = task if kind == 'scratch' and name not in owners else None
         except ValueError as error:
             raise ValueError(f'event line {number}: {error}') from error
-    return {name: dict(task=task, state='completed', exclusive=True, kind='scratch')
-            for name, task in owners.items() if task in completed}
+    rules = {name: dict(task=task, state='completed', exclusive=True, kind='scratch')
+             for name, task in owners.items() if task in completed}
+    for name, task in owners.items():
+        if task in leases and task not in completed:
+            last, ttl = leases[task]
+            if now >= last + ttl:
+                rules[name] = {'state': 'expired'}
+    return rules
 
 
 def main():

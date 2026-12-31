@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import time
 
 from devbox_gc import parse_events
 
@@ -26,6 +27,8 @@ def append_event(root, path, event):
         if os.fstat(stream.fileno()).st_size and os.pread(stream.fileno(), 1, os.fstat(stream.fileno()).st_size - 1) != b'\n':
             raise ValueError('incomplete event log')
         stream.seek(0)
+        if 'lease_seconds' in event or event['event'] == 'heartbeat':
+            event['at'] = int(time.time())
         line = json.dumps(event) + '\n'
         parse_events(itertools.chain(stream, [line]))
         stream.write(line)
@@ -42,6 +45,8 @@ def main():
     start.add_argument('task')
     start.add_argument('--scratch', action='append', default=[])
     start.add_argument('--cache', action='append', default=[])
+    start.add_argument('--lease-seconds', type=int, default=argparse.SUPPRESS)
+    commands.add_parser('heartbeat').add_argument('task')
     commands.add_parser('complete').add_argument('task')
     args = vars(parser.parse_args())
     try:
