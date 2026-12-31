@@ -1,5 +1,6 @@
 """Read-only space planner for dedicated job directories on Linux."""
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -74,38 +75,43 @@ def unique_fields(pairs):
 
 
 def event_rules(path):
+    with path.open(encoding='utf8') as stream:
+        fcntl.flock(stream, fcntl.LOCK_SH)
+        return parse_events(stream)
+
+
+def parse_events(stream):
     started, completed = set(), set()
     owners = {}
-    with path.open(encoding='utf8') as stream:
-        for number, line in enumerate(stream, 1):
-            try:
-                row = json.loads(line, object_pairs_hook=unique_fields)
-                if not isinstance(row, dict):
-                    raise ValueError('expected object')
-                task = row.get('task')
-                if not isinstance(task, str) or not task.strip():
-                    raise ValueError('invalid task')
-                if row.get('event') == 'complete':
-                    if set(row) != {'event', 'task'} or task not in started or task in completed:
-                        raise ValueError('unexpected completion')
-                    completed.add(task)
-                    continue
-                if (row.get('event') != 'start' or task in started or
-                        set(row) - {'event', 'task', 'scratch', 'cache'}):
-                    raise ValueError('unexpected start or unknown field')
-                started.add(task)
-                for kind in ('scratch', 'cache'):
-                    names = row.get(kind, [])
-                    if not isinstance(names, list):
-                        raise ValueError('expected list')
-                    for name in names:
-                        if (not isinstance(name, str) or not name.strip() or
-                                name in ('.', '..') or '/' in name or '\x00' in name):
-                            raise ValueError('expected direct child name')
-                        # A cache or repeated claim permanently vetoes review in this log.
-                        owners[name] = task if kind == 'scratch' and name not in owners else None
-            except ValueError as error:
-                raise ValueError(f'event line {number}: {error}') from error
+    for number, line in enumerate(stream, 1):
+        try:
+            row = json.loads(line, object_pairs_hook=unique_fields)
+            if not isinstance(row, dict):
+                raise ValueError('expected object')
+            task = row.get('task')
+            if not isinstance(task, str) or not task.strip():
+                raise ValueError('invalid task')
+            if row.get('event') == 'complete':
+                if set(row) != {'event', 'task'} or task not in started or task in completed:
+                    raise ValueError('unexpected completion')
+                completed.add(task)
+                continue
+            if (row.get('event') != 'start' or task in started or
+                    set(row) - {'event', 'task', 'scratch', 'cache'}):
+                raise ValueError('unexpected start or unknown field')
+            started.add(task)
+            for kind in ('scratch', 'cache'):
+                names = row.get(kind, [])
+                if not isinstance(names, list):
+                    raise ValueError('expected list')
+                for name in names:
+                    if (not isinstance(name, str) or not name.strip() or
+                            name in ('.', '..') or '/' in name or '\x00' in name):
+                        raise ValueError('expected direct child name')
+                    # A cache or repeated claim permanently vetoes review in this log.
+                    owners[name] = task if kind == 'scratch' and name not in owners else None
+        except ValueError as error:
+            raise ValueError(f'event line {number}: {error}') from error
     return {name: dict(task=task, state='completed', exclusive=True, kind='scratch')
             for name, task in owners.items() if task in completed}
 
