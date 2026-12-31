@@ -33,4 +33,4 @@ Git and container inventory, then separately approved cleanup with an audit trai
 
 ## License
 
-License selection pending. Public preview only; no open-source license granted yet.
+[MIT License](LICENSE) © 2026 Joey Wang.
